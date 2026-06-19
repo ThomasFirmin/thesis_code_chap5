@@ -1,0 +1,135 @@
+# @Author: Thomas Firmin <tfirmin>
+# @Date:   2022-10-03T10:18:51+02:00
+# @Email:  thomas.firmin@univ-lille.fr
+# @Project: Zellij
+# @Last modified by:   tfirmin
+# @Last modified time: 2023-05-16T19:08:43+02:00
+# @License: CeCILL-C (http://www.cecill.info/index.fr.html)
+# @Copyright: Copyright (C) 2022 Thomas Firmin
+
+
+from geleeepicee.optim_conv import ConvMNIST
+from geleeepicee.objective import Objective
+from geleeepicee.early_stoping import NonSpikingPercentageStopping
+from load_dataset import DataGetter
+from search_spaces import old_get_mnist_spikingjelly_cnt
+
+from zellij.core import (
+    Loss,
+    Experiment,
+    Maximizer,
+    UnitSearchspace,
+    Time,
+)
+
+from zellij.strategies.continuous import TuRBO
+from zellij.strategies.tools.turbo_state import TurboState
+
+import torch
+import os
+
+from gpytorch.constraints import Interval
+from gpytorch.kernels import MaternKernel, ScaleKernel
+
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--data", type=int, default=None)
+parser.add_argument("--time", type=int, default=3600)
+parser.add_argument("--dataset", type=str, default="MNIST")
+parser.add_argument("--mpi", type=str, default=False)
+parser.add_argument("--gpu", dest="gpu", action="store_true")
+parser.add_argument("--record_time", dest="record_time", action="store_true")
+parser.add_argument("--save", type=str, default="test_turbo_jelly_mnist")
+parser.add_argument("--gpu_per_node", type=int, default=1)
+
+parser.set_defaults(gpu=True, record_time=True)
+
+args = parser.parse_args()
+data_size = args.data
+dataset_name = args.dataset
+time = args.time
+mpi = args.mpi
+gpu = args.gpu
+record_time = args.record_time
+save_file = args.save
+gpu_per_node = args.gpu_per_node
+
+datagetter = DataGetter(dataset_name, frames=25, datasize=data_size)
+
+model = Objective(
+    network=ConvMNIST,
+    datagetter=datagetter,
+    alpha_test=3,
+    beta_test=0.05,
+    gpu=gpu,
+    early_stopping=NonSpikingPercentageStopping("outpt", 3, 0.05, old=True),
+    max_epochs=40,
+    force_nostop=True,
+    optimizer="ADAM",
+)
+
+loss = Loss(
+    objective=[Maximizer("test")],
+    constraint=["constraint_0"],
+    record_time=record_time,
+    mpi=mpi,
+    kwargs_mode=True,
+    threshold=1,
+)(model)
+
+# Decision variables
+values = old_get_mnist_spikingjelly_cnt()
+sp = UnitSearchspace(values)
+
+batch_size = 30
+tstate = TurboState(dim=sp.size, batch_size=batch_size)
+
+# Jean Zay
+if gpu:
+    loss.model.device = f"cuda"  # 2 GPUs per node
+########
+
+# # Grid5000
+# if gpu:
+#     loss.model.device = f"cuda:{loss.rank%gpu_per_node}"  # 2 GPUs per node
+# #########
+
+stop = Time(time)
+
+covar_module = ScaleKernel(
+    MaternKernel(
+        nu=2.5, ard_num_dims=sp.size, lengthscale_constraint=Interval(0.005, 4.0)
+    )
+)
+noise_constraint = Interval(1e-8, 1e-3)
+
+if loss.rank != 0:
+    bo = TuRBO(
+        sp,
+        tstate,
+        batch_size=batch_size,
+        initial_size=1000,
+        gpu=False,
+        covar_module=covar_module,
+        noise_constraint=noise_constraint,
+        cholesky_size=500,
+        beam=10000,
+    )
+else:
+    bo = TuRBO(
+        sp,
+        tstate,
+        batch_size=batch_size,
+        initial_size=1000,
+        gpu="cuda",  # JeanZay
+        # gpu="cuda:0",  # Grid5000
+        covar_module=covar_module,
+        noise_constraint=noise_constraint,
+        cholesky_size=500,
+        beam=10000,
+    )
+
+
+exp = Experiment(bo, loss, stop, save=save_file)
+exp.run()

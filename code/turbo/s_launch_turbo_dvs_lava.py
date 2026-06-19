@@ -1,0 +1,141 @@
+# @Author: Thomas Firmin <tfirmin>
+# @Date:   2022-10-03T10:18:51+02:00
+# @Email:  thomas.firmin@univ-lille.fr
+# @Project: Zellij
+# @Last modified by:   tfirmin
+# @Last modified time: 2023-05-16T19:08:43+02:00
+# @License: CeCILL-C (http://www.cecill.info/index.fr.html)
+# @Copyright: Copyright (C) 2022 Thomas Firmin
+
+
+from lave.optim_conv import ConvDVS
+from lave.objective import Objective
+from lave.early_stoping import NonSpikingPercentageStopping
+from load_dataset import DataGetter
+from search_spaces import old_get_dvs_lava_cnt
+
+from zellij.core import (
+    Loss,
+    Experiment,
+    Maximizer,
+    UnitSearchspace,
+    Time,
+)
+
+from zellij.strategies.continuous import TuRBO
+from zellij.strategies.tools.turbo_state import TurboState
+
+import torch
+import os
+
+from gpytorch.constraints import Interval
+from gpytorch.kernels import MaternKernel, ScaleKernel
+
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--data", type=int, default=None)
+parser.add_argument("--time", type=int, default=3600)
+parser.add_argument("--dataset", type=str, default="MNIST")
+parser.add_argument("--mpi", type=str, default=False)
+parser.add_argument("--gpu", dest="gpu", action="store_true")
+parser.add_argument("--record_time", dest="record_time", action="store_true")
+parser.add_argument("--save", type=str, default="test_turbo_lava_dvs")
+parser.add_argument("--gpu_per_node", type=int, default=1)
+
+parser.set_defaults(gpu=True, record_time=True)
+
+args = parser.parse_args()
+data_size = args.data
+dataset_name = args.dataset
+time = args.time
+mpi = args.mpi
+gpu = args.gpu
+record_time = args.record_time
+save_file = args.save
+gpu_per_node = args.gpu_per_node
+
+datagetter = DataGetter(dataset_name, frames=50, datasize=data_size)
+
+model = Objective(
+    network=ConvDVS,
+    datagetter=datagetter,
+    alpha_test=1,
+    beta_test=0.3,
+    gpu=gpu,
+    early_stopping=NonSpikingPercentageStopping("outpt", 1, 0.3, old=True),
+    weight_norm=True,
+    max_epochs=15,
+    optimizer="ADAM",
+)
+
+loss = Loss(
+    objective=[Maximizer("test")],
+    constraint=["constraint_0"],
+    record_time=record_time,
+    mpi=mpi,
+    kwargs_mode=True,
+    threshold=1,
+)(model)
+# Decision variables
+values = old_get_dvs_lava_cnt()
+sp = UnitSearchspace(values)
+
+
+batch_size = 30
+tstate = TurboState(dim=sp.size, batch_size=batch_size)
+
+# Jean Zay
+if gpu:
+    loss.model.device = f"cuda"  # 2 GPUs per node
+path = f"/gpfswork/rech/vmz/ujq94yi/ext_dvs/torch_extension_dvst_{loss.rank}"
+########
+
+# # Grid5000
+# if gpu:
+#     loss.model.device = f"cuda:{loss.rank%gpu_per_node}"  # 2 GPUs per node
+# path = f"/home/thfirmin/ext_dvs/torch_extension_dvs_{loss.rank}"
+# #########
+
+if not os.path.exists(path):
+    os.makedirs(path)
+
+os.environ["TORCH_EXTENSIONS_DIR"] = path
+
+stop = Time(time)
+
+covar_module = ScaleKernel(
+    MaternKernel(
+        nu=2.5, ard_num_dims=sp.size, lengthscale_constraint=Interval(0.005, 4.0)
+    )
+)
+noise_constraint = Interval(1e-8, 1e-3)
+
+if loss.rank != 0:
+    bo = TuRBO(
+        sp,
+        tstate,
+        batch_size=batch_size,
+        initial_size=250,
+        gpu=False,
+        covar_module=covar_module,
+        noise_constraint=noise_constraint,
+        cholesky_size=10,
+        beam=100000,
+    )
+else:
+    bo = TuRBO(
+        sp,
+        tstate,
+        batch_size=batch_size,
+        initial_size=250,
+        gpu="cuda",  # JeanZay
+        # gpu="cuda:0",  # Grid5000
+        covar_module=covar_module,
+        noise_constraint=noise_constraint,
+        cholesky_size=10,
+        beam=10000,
+    )
+
+exp = Experiment(bo, stop, save=save_file)
+exp.run()
